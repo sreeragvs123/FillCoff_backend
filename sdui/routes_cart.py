@@ -1,0 +1,155 @@
+"""Endpoints the shell app calls (cart session auth)."""
+
+from typing import Annotated, Dict, List, Optional
+
+from fastapi import APIRouter, Depends, Header, HTTPException, Path, Request, Response
+from fastapi.responses import JSONResponse
+from psycopg2.extras import RealDictCursor
+from pydantic import BaseModel, Field
+import threading
+from collections import OrderedDict
+from . import signing, store
+from .ctx import Ctx
+from .registry import SCREEN_ID_RE
+
+
+class AckIn(BaseModel):
+    shell_version: int = Field(ge=1)
+    manifest_hash: Optional[str] = Field(None, max_length=64)
+    screens: Dict[str, int] = Field(default_factory=dict)  # screen_id -> version now running
+    error: Optional[str] = Field(None, max_length=500)
+
+
+class ReportIn(BaseModel):
+    screen_id: str = Field(pattern=SCREEN_ID_RE)
+    version: int = Field(ge=1)
+    error: Optional[str] = Field(None, max_length=500)
+
+class BatchIn(BaseModel):
+    ids: List[Annotated[str, Field(pattern=SCREEN_ID_RE)]] = Field(min_length=1, max_length=40)
+
+def _etag_of(eff, client, role):
+    rows = sorted((e["kind"], sid, e["version"], e["tree_hash"]) for sid, e in eff.items())
+    return signing.sha256_hex(signing.canon([rows, client, role]))[:32]
+
+
+_ENV_CACHE: "OrderedDict[tuple, dict]" = OrderedDict()  # versions are immutable
+_ENV_LOCK = threading.Lock()
+
+def _envelopes(cur, entries):
+    """entries: [(screen_id, effective_row)] -> {screen_id: signed envelope}"""
+    out, miss = {}, []
+    with _ENV_LOCK:
+        for sid, e in entries:
+            hit = _ENV_CACHE.get((sid, e["version"], e["tree_hash"]))
+            if hit:
+                out[sid] = hit
+            else:
+                miss.append((sid, e))
+
+    trees = store.get_trees(cur, [(sid, e["version"]) for sid, e in miss])
+    for sid, e in miss:
+        tree = trees.get((sid, e["version"]))
+        if tree is None:
+            raise HTTPException(404, "Screen not available")
+        env = signing.envelope({"id": sid, "version": e["version"], "hash": e["tree_hash"],
+                                "min_shell": e["min_shell_version"], "tree": tree})
+        out[sid] = env
+        with _ENV_LOCK:
+            _ENV_CACHE[(sid, e["version"], e["tree_hash"])] = env
+            while len(_ENV_CACHE) > 256:
+                _ENV_CACHE.popitem(last=False)
+    return out
+
+
+
+
+def build(ctx: Ctx) -> APIRouter:
+    r = APIRouter(prefix="/v1/ui", tags=["server-driven-ui"])
+    ShellVer = Annotated[int, Header(ge=1)]  # X-Shell-Version
+
+    def _cur(conn):
+        return conn.cursor(cursor_factory=RealDictCursor)
+
+    def _resolve(cur, caller, v):
+        sc = ctx.scope_of(caller)
+        client, role = store.resolve_profile(cur, caller["user_id"], sc)
+        eff = store.effective_for(cur, caller["user_id"], sc, v, client, role)
+        return client, role, eff, _etag_of(eff, client, role)
+
+    def _signed_manifest(cur, eff, client, role):
+        def tree_of(kind):
+            row = next((e for e in eff.values() if e["kind"] == kind), None)
+            return ({"version": row["version"], "tree": store.get_tree(cur, row["screen_id"], row["version"])}
+                    if row else None)
+        screens = {sid: {"version": e["version"], "hash": e["tree_hash"], "min_shell": e["min_shell_version"]}
+                   for sid, e in sorted(eff.items()) if e["kind"] == "screen"}
+        return signing.envelope({"schema": 1, "nav": tree_of("nav"), "theme": tree_of("theme"),
+                                 "screens": screens, "profile": {"client": client, "role": role}})
+
+    @r.get("/manifest")
+    def manifest(request: Request, caller=Depends(ctx.cart_dep), x_shell_version: ShellVer = 1):
+        """Signed list of {screen -> version/hash} this cart should run, plus nav. ETag/304."""
+        with ctx.get_conn() as conn:
+            cur = _cur(conn)
+            client, role, eff, etag = _resolve(cur, caller, x_shell_version)
+            store.touch_device(cur, caller["user_id"], caller.get("username"), ctx.scope_of(caller), x_shell_version)
+            headers = {"ETag": f'"{etag}"', "Cache-Control": "no-cache"}
+            env = (None if request.headers.get("if-none-match") == headers["ETag"]
+                   else _signed_manifest(cur, eff, client, role))
+            conn.commit()
+        if env is None:
+            return Response(status_code=304, headers=headers)
+        return JSONResponse({**env, "etag": etag}, headers=headers)
+
+    def _etag_only(caller, x_shell_version, cur=None):
+        """For /v1/cart/sync-state. Pass an open RealDictCursor to share its connection."""
+        if cur is None:
+            with ctx.get_conn() as conn:
+                etag = _etag_only(caller, x_shell_version, _cur(conn))
+                conn.commit()
+                return etag
+        etag = _resolve(cur, caller, x_shell_version)[3]
+        store.touch_device(cur, caller["user_id"], caller.get("username"), ctx.scope_of(caller), x_shell_version)
+        return etag
+
+    r.manifest_etag = _etag_only
+
+    @r.get("/screens/{screen_id}")
+    def screen(screen_id: Annotated[str, Path(pattern=SCREEN_ID_RE)], version: Optional[int] = None,
+               caller=Depends(ctx.cart_dep), x_shell_version: ShellVer = 1):
+        with ctx.get_conn() as conn:
+            cur = _cur(conn)
+            e = _resolve(cur, caller, x_shell_version)[2].get(screen_id)
+            if not e or e["kind"] != "screen":
+                raise HTTPException(404, "Screen not available")
+            if version is not None and version != e["version"]:
+                raise HTTPException(409, f"Current version is {e['version']}; re-fetch the manifest")
+            return _envelopes(cur, [(screen_id, e)])[screen_id]
+
+    @r.post("/screens/batch")
+    def screens_batch(body: BatchIn, caller=Depends(ctx.cart_dep), x_shell_version: ShellVer = 1):
+        with ctx.get_conn() as conn:
+            cur = _cur(conn)
+            eff = _resolve(cur, caller, x_shell_version)[2]
+            entries = [(sid, eff[sid]) for sid in body.ids if sid in eff and eff[sid]["kind"] == "screen"]
+            return {"screens": _envelopes(cur, entries)}
+
+    @r.post("/ack")
+    def ack(body: AckIn, caller=Depends(ctx.cart_dep)):
+        """Shell reports what it is running after a successful swap."""
+        with ctx.get_conn() as conn:
+            store.ack_device(_cur(conn), caller["user_id"], caller.get("username"), ctx.scope_of(caller),
+                             body.shell_version, body.manifest_hash, body.screens, body.error)
+            conn.commit()
+        return {"ok": True}
+
+    @r.post("/report")
+    def report(body: ReportIn, caller=Depends(ctx.cart_dep)):
+        """Shell reports a screen it failed to render (and fell back from)."""
+        with ctx.get_conn() as conn:
+            rolled = store.record_report(_cur(conn), caller["user_id"], body.screen_id, body.version, body.error)
+            conn.commit()
+        return {"ok": True, "auto_rolled_back": rolled}
+
+    return r
