@@ -1,6 +1,6 @@
 """FCM nudges, reusing the project's existing fcm.py fan-out. Pushes carry no payload beyond an
 action name: the app re-fetches over HTTPS. Never raises (the change already succeeded; carts that
-miss a push catch up on resume / the slow fallback poll)."""
+miss a push catch up on the next event-driven sync)."""
 import time
 from typing import List
 from concurrent.futures import ThreadPoolExecutor
@@ -9,14 +9,14 @@ from psycopg2.extras import RealDictCursor
 from . import store
 
 _WORKERS = 8
+_FANOUT = ThreadPoolExecutor(_WORKERS, thread_name_prefix="sdui-fcm")
 
 def _send(fcm, get_conn, by, ids, data, tag):
     """fcm sends one HTTP call per token; split big audiences across threads."""
     if len(ids) <= 16:
-        return fcm._fanout_to_carts(get_conn, by, ids, data, tag)
+        return _FANOUT.submit(fcm._fanout_to_carts, get_conn, by, ids, data, tag).result()
     chunks = [c for c in (ids[i::_WORKERS] for i in range(_WORKERS)) if c]
-    with ThreadPoolExecutor(len(chunks)) as ex:
-        list(ex.map(lambda c: fcm._fanout_to_carts(get_conn, by, c, data, tag), chunks))
+    list(_FANOUT.map(lambda c: fcm._fanout_to_carts(get_conn, by, c, data, tag), chunks))
 
 
 def _cart_ids_at(get_conn, location_ids: List[int]) -> List[int]:
@@ -59,7 +59,7 @@ def _tables_nudge(get_conn, location_id: int) -> None:
     try:
         import fcm
         ids = _cart_ids_at(get_conn, [location_id])
-        fcm._fanout_to_carts(get_conn, "tables", ids,
+        _send(fcm, get_conn, "tables", ids,
                              {"action": "tables-changed", "ts": str(int(time.time()))}, "tables")
     except Exception as e:  # noqa: BLE001
         print(f"[tables] nudge failed: {e}")

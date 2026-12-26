@@ -12,7 +12,6 @@ Rows are never deleted on release -> free seating history for turnover analytics
 Deletes of tables are soft (active=FALSE) so old orders keep a valid table reference.
 """
 import hashlib
-import time
 from typing import Dict, List, Optional
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Path, Request, Response
@@ -84,13 +83,14 @@ SELECT md5(
     COALESCE((SELECT string_agg(id::text || ':' || table_id::text || ':' || guests::text || ':' ||
                                 COALESCE(seated_by_name, '') || ':' || COALESCE(billed_at::text, '') || ':' ||
                                 COALESCE(paid_at::text, ''), ',' ORDER BY id)
-                FROM table_seatings_test WHERE location_id = %(loc)s AND released_at IS NULL), '')
+                FROM table_seatings_test WHERE location_id = %(loc)s AND released_at IS NULL
+                  AND seated_at >= NOW() - make_interval(hours => %(hours)s)), '')
 ) AS rev
 """
 
 def tables_rev(cur, loc: int) -> str:
     """cur must be a RealDictCursor."""
-    cur.execute(TABLES_REV_SQL, {"loc": loc})
+    cur.execute(TABLES_REV_SQL, {"loc": loc, "hours": STALE_AFTER_HOURS})
     return cur.fetchone()["rev"]
 
 class TableIn(BaseModel):
@@ -168,15 +168,6 @@ def mount(app, *, get_conn, cart_dep, admin_dep, push=None) -> None:
             "WHERE location_id = %s AND released_at IS NULL "
             "AND seated_at < NOW() - make_interval(hours => %s)", (loc, STALE_AFTER_HOURS))
 
-        
-    _last_sweep: Dict[int, float] = {}
-    def _sweep_throttled(cur, loc: int) -> None:  # reads sweep at most once a minute per location
-        now = time.monotonic()
-        if now - _last_sweep.get(loc, 0.0) >= 60:
-            _last_sweep[loc] = now
-            _sweep(cur, loc)
-
-
     def _shape(row: dict, caller: dict, client_id: Optional[str] = None) -> dict:
         """One table + its (optional) open seating, in the shape the app consumes."""
         occupied = row["seating_id"] is not None
@@ -204,7 +195,6 @@ def mount(app, *, get_conn, cart_dep, admin_dep, push=None) -> None:
 
     def _floor(cur, caller: dict, client_id: Optional[str] = None) -> list:
         loc = caller["location_id"]
-        _sweep_throttled(cur, loc)
         cur.execute(_SEAT_SELECT + "WHERE t.location_id = %s AND t.active "
                     "ORDER BY t.sort, t.section, t.name", (loc,))
         return [_shape(dict(x), caller, client_id) for x in cur.fetchall()]
@@ -232,7 +222,7 @@ def mount(app, *, get_conn, cart_dep, admin_dep, push=None) -> None:
             return {"tables": [], "server_time": None}
         with get_conn() as conn:
             cur = _cur(conn)
-            _sweep_throttled(cur, loc)
+            _sweep(cur, loc)
             # "mine" flags depend on user + device, so they are part of the tag
             raw = f"{tables_rev(cur, loc)}|{caller.get('user_id')}|{client_id or ''}"
             tag = '"' + hashlib.md5(raw.encode()).hexdigest() + '"'

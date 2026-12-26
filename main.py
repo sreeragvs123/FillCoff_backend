@@ -32,7 +32,7 @@ from pydantic import BaseModel, Field
 
 load_dotenv(
     dotenv_path=os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env"),
-    override=True
+    override=False
 )
 
 DATABASE_URL = os.environ.get("DATABASE_URL")
@@ -10294,10 +10294,14 @@ import sdui
 from sdui.notify import fillcoff_push, tables_push
 from sdui import dining_tables, sync_state, code_push
 
-sdui.mount(app, get_conn=get_conn, cart_dep=require_cart_session, admin_dep=require_dashboard_admin,
-           push=fillcoff_push(get_conn))
-dining_tables.mount(app, get_conn=get_conn, cart_dep=require_cart_session,
-                    admin_dep=require_dashboard_admin, push=tables_push(get_conn))
-sync_state.mount(app, get_conn=get_conn, cart_dep=require_cart_session)
+from sdui.integration import cart_access, pooled_connections
+
+sdui_conn = pooled_connections(app, DATABASE_URL)
+sdui_cart = cart_access(sdui_conn, _extract_bearer, _is_past_grace, _grace_period_days)
+sdui.mount(app, get_conn=sdui_conn, cart_dep=sdui_cart, admin_dep=require_dashboard_admin,
+           push=fillcoff_push(sdui_conn))
+dining_tables.mount(app, get_conn=sdui_conn, cart_dep=sdui_cart,
+                    admin_dep=require_dashboard_admin, push=tables_push(sdui_conn))
+sync_state.mount(app, get_conn=sdui_conn, cart_dep=sdui_cart)
 code_push.mount(app, get_conn=get_conn, api_token=API_TOKEN,
                 extract_bearer=_extract_bearer, require_admin78=require_admin78)

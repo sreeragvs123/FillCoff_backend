@@ -2,7 +2,7 @@
 
 from typing import Annotated, Dict, List, Optional
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Path, Request, Response
+from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException, Path, Request, Response
 from fastapi.responses import JSONResponse
 from psycopg2.extras import RealDictCursor
 from pydantic import BaseModel, Field
@@ -77,15 +77,28 @@ def build(ctx: Ctx) -> APIRouter:
         eff = store.effective_for(cur, caller["user_id"], sc, v, client, role)
         return client, role, eff, _etag_of(eff, client, role)
 
-    def _signed_manifest(cur, eff, client, role):
+    manifests = OrderedDict()
+
+    def _signed_manifest(cur, eff, client, role, etag):
+        # Recompute eligibility each time. Only the signed bytes are reused.
+        with _ENV_LOCK:
+            if etag in manifests:
+                manifests.move_to_end(etag)
+                return manifests[etag]
         def tree_of(kind):
             row = next((e for e in eff.values() if e["kind"] == kind), None)
             return ({"version": row["version"], "tree": store.get_tree(cur, row["screen_id"], row["version"])}
                     if row else None)
         screens = {sid: {"version": e["version"], "hash": e["tree_hash"], "min_shell": e["min_shell_version"]}
                    for sid, e in sorted(eff.items()) if e["kind"] == "screen"}
-        return signing.envelope({"schema": 1, "nav": tree_of("nav"), "theme": tree_of("theme"),
+        result = signing.envelope({"schema": 1, "nav": tree_of("nav"), "theme": tree_of("theme"),
                                  "screens": screens, "profile": {"client": client, "role": role}})
+
+        with _ENV_LOCK:
+            manifests[etag] = result
+            if len(manifests) > 128:
+                manifests.popitem(last=False)
+        return result
 
     @r.get("/manifest")
     def manifest(request: Request, caller=Depends(ctx.cart_dep), x_shell_version: ShellVer = 1):
@@ -94,9 +107,9 @@ def build(ctx: Ctx) -> APIRouter:
             cur = _cur(conn)
             client, role, eff, etag = _resolve(cur, caller, x_shell_version)
             store.touch_device(cur, caller["user_id"], caller.get("username"), ctx.scope_of(caller), x_shell_version)
-            headers = {"ETag": f'"{etag}"', "Cache-Control": "no-cache"}
+            headers = {"ETag": f'"{etag}"', "Cache-Control": "private, no-cache", "Vary": "Authorization, X-Shell-Version"}
             env = (None if request.headers.get("if-none-match") == headers["ETag"]
-                   else _signed_manifest(cur, eff, client, role))
+                   else _signed_manifest(cur, eff, client, role, etag))
             conn.commit()
         if env is None:
             return Response(status_code=304, headers=headers)
@@ -145,11 +158,19 @@ def build(ctx: Ctx) -> APIRouter:
         return {"ok": True}
 
     @r.post("/report")
-    def report(body: ReportIn, caller=Depends(ctx.cart_dep)):
+    def report(body: ReportIn, bg: BackgroundTasks, caller=Depends(ctx.cart_dep)):
         """Shell reports a screen it failed to render (and fell back from)."""
         with ctx.get_conn() as conn:
-            rolled = store.record_report(_cur(conn), caller["user_id"], body.screen_id, body.version, body.error)
+            # A cached version can fail after the cart has already been retargeted.
+            cur = _cur(conn)
+            cur.execute("SELECT 1 FROM sdui_versions_test WHERE screen_id=%s AND version=%s",
+                        (body.screen_id, body.version))
+            if not cur.fetchone():
+                raise HTTPException(404, "Unknown screen version")
+            rolled = store.record_report(cur, caller["user_id"], body.screen_id, body.version, body.error)
             conn.commit()
+        if rolled and ctx.push:
+            bg.add_task(ctx.push, "auto_rollback", {"all": True})
         return {"ok": True, "auto_rolled_back": rolled}
 
     return r

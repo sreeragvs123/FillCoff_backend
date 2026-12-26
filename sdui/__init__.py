@@ -9,7 +9,13 @@ from .ctx import Ctx
 def mount(app, *, get_conn, cart_dep, admin_dep, scope_of=None, push=None) -> None:
     from . import admin_tools, routes_admin, routes_cart, signing, store
 
-    signing.check_config()  # may raise if SDUI_REQUIRE_SIGNING=1 and no key — intentional
+    try:
+        signing.check_config()
+    except (RuntimeError, ValueError):
+        # Keep legacy startup available, but never serve unsigned UI on a configuration failure.
+        import logging
+        logging.getLogger(__name__).exception("SDUI disabled: invalid signing configuration")
+        return
 
     @app.on_event("startup")
     def _sdui_schema():

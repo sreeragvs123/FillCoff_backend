@@ -103,14 +103,14 @@ DEFAULT_ROLE = "waiter"
 
 def resolve_profile(cur, user_id: int, location_id: Optional[int]) -> Tuple[str, str]:
     """(client_key, ui_role) for a cart: per-user override, else the location's client, else defaults."""
-    cur.execute("SELECT client_key, ui_role FROM sdui_profiles_test WHERE user_id = %s", (user_id,))
-    p = cur.fetchone() or {}
-    client = p.get("client_key")
-    if not client and location_id is not None:
-        cur.execute("SELECT client_key FROM sdui_client_locations_test WHERE location_id = %s", (location_id,))
-        row = cur.fetchone()
-        client = row["client_key"] if row else None
-    return client or DEFAULT_CLIENT, p.get("ui_role") or DEFAULT_ROLE
+    cur.execute(
+        "SELECT COALESCE(p.client_key, l.client_key) AS client_key, p.ui_role "
+        "FROM (VALUES (%s::int, %s::int)) AS account(uid, loc) "
+        "LEFT JOIN sdui_profiles_test p ON p.user_id=account.uid "
+        "LEFT JOIN sdui_client_locations_test l ON l.location_id=account.loc",
+        (user_id, location_id))
+    row = cur.fetchone() or {}
+    return row.get("client_key") or DEFAULT_CLIENT, row.get("ui_role") or DEFAULT_ROLE
 
 
 def _matches(r: dict, user_id: int, location_id: Optional[int],
@@ -152,7 +152,14 @@ def effective_for(cur, user_id: int, location_id: Optional[int], shell_version: 
         "FROM sdui_releases_test r "
         "JOIN sdui_versions_test v ON v.screen_id = r.screen_id AND v.version = r.version "
         "JOIN sdui_screens_test s ON s.id = r.screen_id "
-        "WHERE r.active ORDER BY r.id DESC")
+        "WHERE r.active AND v.min_shell_version <= %s AND ("
+        "r.audience @> %s OR r.audience @> %s OR ("
+        "NOT (r.audience ? 'cart_user_ids') AND "
+        "(NOT (r.audience ? 'location_ids') OR r.audience @> %s) AND "
+        "(NOT (r.audience ? 'clients') OR r.audience @> %s) AND "
+        "(NOT (r.audience ? 'roles') OR r.audience @> %s))) ORDER BY r.id DESC",
+        (shell_version, Json({"all": True}), Json({"cart_user_ids": [user_id]}),
+         Json({"location_ids": [location_id]}), Json({"clients": [client]}), Json({"roles": [role]})))
     out: Dict[str, dict] = {}
     for r in cur.fetchall():  # newest first
         if r["min_shell_version"] > shell_version or not _matches(r, user_id, location_id, client, role):
@@ -250,6 +257,8 @@ def ack_device(cur, user_id: int, username: Optional[str], scope_id: Optional[in
 def record_report(cur, user_id: int, screen_id: str, version: int, error: Optional[str]) -> bool:
     """Store a render failure. When enough DISTINCT carts fail the same version
     within an hour, deactivate its releases. Returns True if that happened."""
+    # Serialize only failures of the same version to avoid missing a concurrent threshold crossing.
+    cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s), %s)", (screen_id, version))
     cur.execute("INSERT INTO sdui_reports_test (user_id, screen_id, version, error) VALUES (%s,%s,%s,%s)",
                 (user_id, screen_id, version, (error or "")[:500]))
     cur.execute(
@@ -296,10 +305,3 @@ def list_devices(cur) -> List[dict]:
 def list_audit(cur, limit: int) -> List[dict]:
     cur.execute("SELECT * FROM sdui_audit_test ORDER BY id DESC LIMIT %s", (limit,))
     return cur.fetchall()
-
-def get_trees(cur, pairs) -> Dict[tuple, Any]:
-    if not pairs:
-        return {}
-    cur.execute("SELECT screen_id, version, tree FROM sdui_versions_test WHERE (screen_id, version) IN %s",
-                (tuple(pairs),))
-    return {(r["screen_id"], r["version"]): r["tree"] for r in cur.fetchall()}
