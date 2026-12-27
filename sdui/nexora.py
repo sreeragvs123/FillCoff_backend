@@ -3,6 +3,8 @@ import json
 import math
 import re
 from pathlib import Path
+from typing import Literal
+from uuid import UUID
 from typing import Annotated, Optional
 
 from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException, Request
@@ -17,6 +19,19 @@ Name = Annotated[str, Field(min_length=1, max_length=200, pattern=r'\S')]
 
 class Strict(BaseModel):
     model_config = ConfigDict(extra='forbid', allow_inf_nan=False, strict=True)
+
+
+class PrinterProfile(Strict):
+    transport: Literal['bluetooth', 'usb']
+    paper: Literal[58, 80]
+    columns: int = Field(ge=16, le=64)
+    feed: Literal[2, 4, 6, 8, 10]
+    baud: Literal[9600, 19200, 38400, 57600, 115200]
+
+
+class PrinterUpdate(Strict):
+    revision: int = Field(ge=0, le=9223372036854775806)
+    profile: PrinterProfile
 
 
 class Category(Strict):
@@ -318,6 +333,37 @@ def mount(app,get_conn,bearer,expired,grace,scope,is_demo):
     def audit(cur,loc,uid,subject,op,version,changes):
         cur.execute("""INSERT INTO nexora_history(location_id,actor,subject,operation,revision,changes)
                     VALUES(%s,%s,%s,%s,%s,%s)""",(loc,uid,subject,op,version,Json(changes)))
+
+    @r.get('/printers/{terminal}')
+    def read_printer(terminal: UUID, user=Depends(require_mobile)):
+        policy.require(user, 'device.printer')
+        with get_conn() as db:
+            cur = db.cursor(cursor_factory=RealDictCursor)
+            cur.execute('SELECT revision, profile FROM nexora_printers WHERE location_id=%s AND terminal=%s',
+                        (user['location_id'], str(terminal)))
+            return cur.fetchone() or {'revision': 0, 'profile': None}
+
+    @r.put('/printers/{terminal}')
+    def save_printer(terminal: UUID, body: PrinterUpdate, user=Depends(require_mobile)):
+        policy.require(user, 'device.printer')
+        loc, uid = user['location_id'], user['user_id']
+        profile = body.profile.model_dump()
+        with get_conn() as db:
+            cur = db.cursor()
+            if body.revision == 0:
+                cur.execute('''INSERT INTO nexora_printers(location_id,terminal,revision,profile)
+                               VALUES(%s,%s,1,%s) ON CONFLICT DO NOTHING RETURNING revision''',
+                            (loc, str(terminal), Json(profile)))
+            else:
+                cur.execute('''UPDATE nexora_printers SET profile=%s,revision=revision+1
+                               WHERE location_id=%s AND terminal=%s AND revision=%s RETURNING revision''',
+                            (Json(profile), loc, str(terminal), body.revision))
+            row = cur.fetchone()
+            if not row:
+                raise HTTPException(409, 'Printer settings changed. Reopen Printer and try again.')
+            audit(cur, loc, uid, uid, 'printer', row[0], {'terminal': str(terminal), **profile})
+            db.commit()
+            return {'revision': row[0], 'profile': profile}
 
     @r.post('/team')
     def create_worker(body:Worker,x_nexora_location:Annotated[int,Header()],

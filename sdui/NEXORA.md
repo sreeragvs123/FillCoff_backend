@@ -33,3 +33,23 @@ Use two staging locations. Verify a manager cannot delegate, a cashier cannot ch
 The authenticated /v1/nexora endpoints are GET /locations, /context and /grants, POST /team, PUT /grants/{target} and /config. Select the assigned location using X-Nexora-Location. Writes use revision checks for grants and configuration.
 
 For rollback, pause writes and reconcile pending orders. Restore matching app and API versions together. Retain nexora_grants, nexora_config and nexora_history for recovery. A legacy build ignores the new grants and published configuration. Review access before reopening sales.
+
+## Android printer setup
+
+The same startup SQL adds nexora_printers. Deploy this API before the updated Android release. Grant device.printer to operators who should configure and print. The phone communicates directly with the printer. Render does not reach into the shop network or queue jobs.
+
+GET and PUT /v1/nexora/printers/{terminal} take the normal mobile bearer token and assigned X-Nexora-Location. The terminal UUID is generated on installation. Empty profiles return revision 0 and a null profile. PUT an object such as
+
+```json
+{"revision":0,"profile":{"transport":"usb","paper":58,"columns":32,"feed":4,"baud":9600}}
+```
+
+Use the revision returned on each write for the next save. A 409 requires reloading. Profiles are scoped to location and terminal. The server stores and audits formatting and transport only. Device selection stays in secure local storage. Reinstallation or clearing application data may require setup again. Saved profiles work locally without fetching on each print. Changes for signed-in FillCoff terminals require connectivity to save.
+
+### Acceptance checks
+
+1. In Settings → Printer, select Bluetooth, grant the requested permission and enable Bluetooth. Scan, select a Classic SPP printer and accept Android pairing if prompted. For a printer requiring a PIN, pair in Android settings first. BLE-only printers are unsupported.
+2. Alternatively attach a USB host adapter, select USB and scan for a raw Printer Class interface or a supported USB serial adapter. For serial, match the printer baud rate (8N1). Attach only one printer of the same model. Grant Android USB access on the first print.
+3. Select 58 mm (32 columns) or 80 mm (48 columns), adjust columns and feed, then print a test. Check that the numeric ruler fits and the tear bar is reachable. Save printer and reopen to verify the selection.
+4. Complete a split sale. Tap Print receipt on the success screen. Verify the amounts and confirm retrying a disconnected printer does not create a second sale. The printer must understand ESC/POS text. Receipts use ASCII with Rs for currency. Other characters use a question mark. A successful send confirms transport only, not paper output.
+5. Switch locations and verify that no previous printer is selected. Remove device.printer and refresh access. Verify that setup and printing are unavailable.

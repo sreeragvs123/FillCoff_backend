@@ -159,3 +159,24 @@ def test_catalog_diff_requires_each_sensitive_action():
     new={'categories':[], 'items':[dict(id='one',price=2,available=False)]}
     assert nexora.catalog_actions(prior,new,'import') >= {
         'catalog.edit','catalog.delete','catalog.prices','catalog.availability','catalog.import'}
+
+
+def test_printer_profiles(client):
+    c, cur = client
+    path = '/v1/nexora/printers/11e20634-3169-4e38-b2f2-8ba1fcf6af50'
+    h = {'authorization': 'staff'}
+    profile = dict(transport='usb', paper=58, columns=32, feed=4, baud=9600)
+    body = dict(revision=0, profile=profile)
+    assert c.get(path, headers=h).json() == dict(revision=0, profile=None)
+    assert c.put(path, headers=h, json=body).json() == dict(revision=1, profile=profile)
+    assert c.put(path, headers=h, json=body).status_code == 409
+    assert c.get(path, headers={'authorization':'other'}).json()['profile'] is None
+    assert c.get(path, headers={**h,'x-nexora-location':'2'}).status_code == 403
+    assert c.put(path, headers={'authorization':'owner','x-nexora-location':'1'}, json=body).status_code == 403
+    for invalid in [dict(columns=0), dict(feed=1), dict(transport='wifi'), dict(address='private')]:
+        assert c.put(path, headers=h, json=dict(revision=1, profile={**profile, **invalid})).status_code == 422
+    profile.update(transport='bluetooth', paper=80, columns=48)
+    assert c.put(path, headers=h, json=dict(revision=1,profile=profile)).json()['revision'] == 2
+    assert c.get(path, headers=h).json()['profile'] == profile
+    cur.execute("SELECT count(*) FROM nexora_history WHERE operation='printer'")
+    assert cur.fetchone()[0] == 2

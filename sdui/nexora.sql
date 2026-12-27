@@ -17,3 +17,11 @@ CREATE TABLE IF NOT EXISTS nexora_history (
  created_at timestamptz NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS nexora_history_recent ON nexora_history(location_id,id DESC);
+
+CREATE TABLE IF NOT EXISTS nexora_printers (
+ location_id integer NOT NULL REFERENCES locations_test(id) ON DELETE CASCADE,
+ terminal uuid NOT NULL,
+ revision bigint NOT NULL CHECK (revision > 0),
+ profile jsonb NOT NULL,
+ PRIMARY KEY(location_id, terminal)
+);
