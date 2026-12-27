@@ -314,7 +314,7 @@ def verify_token(authorization: Annotated[Optional[str], Header()] = None):
             SELECT s.user_id, u.active
             FROM cart_sessions_test s
             JOIN cart_users_test u ON u.id = s.user_id
-            WHERE s.token = %s AND s.revoked = FALSE AND u.role NOT IN ('nexora:manager','nexora:staff')
+            WHERE s.token = %s AND s.revoked = FALSE
             """,
             (token,),
         )
@@ -327,11 +327,6 @@ def verify_token(authorization: Annotated[Optional[str], Header()] = None):
         )
         conn.commit()
     return True
-
-
-def mobile_cart(request: Request, authorization: Annotated[Optional[str], Header()] = None,
-                x_nexora_location: Annotated[Optional[int], Header()] = None):
-    return sdui_cart(request, authorization, x_nexora_location)
 
 
 def require_cart_session(authorization: Annotated[Optional[str], Header()] = None) -> Dict[str, Any]:
@@ -347,7 +342,7 @@ def require_cart_session(authorization: Annotated[Optional[str], Header()] = Non
             SELECT u.id AS user_id, u.username, u.location_id, u.active, u.is_dev
             FROM cart_sessions_test s
             JOIN cart_users_test u ON u.id = s.user_id
-            WHERE s.token = %s AND s.revoked = FALSE AND u.role NOT IN ('nexora:manager','nexora:staff')
+            WHERE s.token = %s AND s.revoked = FALSE
             """,
             (token,),
         )
@@ -385,7 +380,6 @@ class Order(BaseModel):
     qr_nickname: Optional[str] = None
     app_version: Optional[str] = None
     discount_pct: Optional[float] = 0
-    packaging_charge: float = Field(default=0, ge=0, allow_inf_nan=False)
     taken_as_guest: Optional[bool] = False
     # v2.0.2 split-payment: pure cash → cash_amount=total, upi_amount=0.
     # Pure UPI → mirror. Mix → both > 0. Older clients omit these; server
@@ -892,7 +886,7 @@ def _clean_modules(mods: Any) -> Dict[str, Dict[str, bool]]:
 
 
 def _custom_role(cur, slug: str) -> Optional[Dict[str, Any]]:
-    if not slug or slug in ('nexora:manager','nexora:staff'):
+    if not slug:
         return None
     cur.execute("SELECT slug, name, modules, active FROM dashboard_roles_test WHERE slug = %s", (slug,))
     r = cur.fetchone()
@@ -3943,7 +3937,7 @@ def procurement_approve(
 @app.post("/v1/cart/procurement/raise")
 def cart_procurement_raise(
     body: ProcurementRaiseIn,
-    caller: Dict[str, Any] = Depends(mobile_cart),
+    caller: Dict[str, Any] = Depends(require_cart_session),
 ):
     """CM raises a request from the POS app → PENDING_FO_APPROVAL (their FO must
     approve before it reaches the IM). Pinned to the CM's own cart. Idempotent by
@@ -4393,7 +4387,7 @@ def procurement_suspense_list(
 # own location_id. Consumed by APK v2's GRN Receive screen.
 
 @app.get("/v1/cart/ingredients")
-def cart_ingredients(caller: Dict[str, Any] = Depends(mobile_cart)):
+def cart_ingredients(caller: Dict[str, Any] = Depends(require_cart_session)):
     """Ingredient + pack catalog for the CM's PR form (APK). Cart-token scoped,
     read-only. Lets the app show packs (1 kg, 1 L, …) and convert packs → base
     units before POSTing /v1/cart/procurement/raise (which expects base units)."""
@@ -4442,7 +4436,7 @@ class CartCloseIn(BaseModel):
 
 
 @app.get("/v1/cart/inventory")
-def cart_inventory(caller: Dict[str, Any] = Depends(mobile_cart)):
+def cart_inventory(caller: Dict[str, Any] = Depends(require_cart_session)):
     """Server-authoritative inventory for the CM's Inventory tab, per ingredient:
       opening (OS) = yesterday's closing stock (carried forward on read — no cron),
       added   (AS) = today's VERIFIED GRN receipts (accumulated),
@@ -4501,7 +4495,7 @@ def cart_inventory(caller: Dict[str, Any] = Depends(mobile_cart)):
 
 
 @app.post("/v1/cart/inventory/close")
-def cart_inventory_close(body: CartCloseIn, caller: Dict[str, Any] = Depends(mobile_cart)):
+def cart_inventory_close(body: CartCloseIn, caller: Dict[str, Any] = Depends(require_cart_session)):
     """CM submits closing stock (CS) PER ITEM. Each submitted item locks; items not
     yet submitted stay open for later the same day (partial close). Re-submitting an
     already-closed item is ignored (per-item lock). Once IST midnight passes the
@@ -4571,7 +4565,7 @@ def cart_inventory_close(body: CartCloseIn, caller: Dict[str, Any] = Depends(mob
 
 @app.get("/v1/cart/procurement/incoming")
 def cart_procurement_incoming(
-    caller: Dict[str, Any] = Depends(mobile_cart),
+    caller: Dict[str, Any] = Depends(require_cart_session),
 ):
     """Deliveries this cart still needs to physically sign off on."""
     _require_erp_v2()
@@ -4644,7 +4638,7 @@ def cart_procurement_incoming(
 @app.post("/v1/cart/procurement/receive")
 def cart_procurement_receive(
     body: ProcurementReceiveIn,
-    caller: Dict[str, Any] = Depends(mobile_cart),
+    caller: Dict[str, Any] = Depends(require_cart_session),
 ):
     """APK GRN sign-off — same core logic as the dashboard endpoint, but
     scoped to the caller's own cart. Idempotent per line via client_uuid."""
@@ -5194,7 +5188,7 @@ class FcmTokenIn(BaseModel):
 @app.post("/v1/cart/fcm-token")
 def register_fcm_token(
     body: FcmTokenIn,
-    caller: Dict[str, Any] = Depends(mobile_cart),
+    caller: Dict[str, Any] = Depends(require_cart_session),
 ):
     """Cart app calls this after every successful login to register/refresh its FCM token.
     Bound to the calling cart user — one physical device typically maps to one user."""
@@ -5343,7 +5337,7 @@ def _menu_cloud_enabled() -> bool:
 
 
 @app.get("/v1/menu")
-def get_cloud_menu(caller: Dict[str, Any] = Depends(mobile_cart)):
+def get_cloud_menu(caller: Dict[str, Any] = Depends(require_cart_session)):
     """Carts poll this after an FCM 'menu-changed' nudge, or opportunistically
     on each sync tick. Returns enabled=false (no payload) whenever the flag
     is off. Resolution: this cart's own published menu (menu_publications_test)
@@ -5723,7 +5717,7 @@ def dashboard_item_stock(location_id: int, date: Optional[str] = None,
 
 
 @app.get("/v1/cart/item-stock")
-def cart_item_stock(caller: Dict[str, Any] = Depends(mobile_cart)):
+def cart_item_stock(caller: Dict[str, Any] = Depends(require_cart_session)):
     """The cart's assignable-item stock for today (Items form in POS inventory)."""
     cart_id = caller["location_id"]
     ist_date = _ist_today_date()
@@ -5739,7 +5733,7 @@ class ItemClosingIn(BaseModel):
 
 
 @app.post("/v1/cart/item-closing")
-def cart_item_closing(body: ItemClosingIn, caller: Dict[str, Any] = Depends(mobile_cart)):
+def cart_item_closing(body: ItemClosingIn, caller: Dict[str, Any] = Depends(require_cart_session)):
     """CM submits item closing counts (CS). Keyed by device-ts business date so a
     just-before-midnight count that syncs late lands on the right day."""
     cart_id = caller["location_id"]
@@ -7647,7 +7641,6 @@ def _decrement_stock_for_order(cur, order_id, location_id, items, created_at):
 def bulk_orders(
     request: Request,
     body: BulkOrders,
-    x_nexora_location: Annotated[Optional[int], Header()] = None,
     authorization: Annotated[Optional[str], Header()] = None,
 ):
     """Cart pushes orders for its own location. Shared API_TOKEN can push any
@@ -7658,9 +7651,21 @@ def bulk_orders(
     if token == API_TOKEN:
         pass
     else:
-        actor = sdui_cart(request, authorization, x_nexora_location)
-        nexora.check_orders(actor, body.orders)
-        enforced_location_id = actor["location_id"]
+        with get_conn() as conn:
+            cur = conn.cursor(cursor_factory=RealDictCursor)
+            cur.execute(
+                """
+                SELECT u.location_id, u.active
+                FROM cart_sessions_test s
+                JOIN cart_users_test u ON u.id = s.user_id
+                WHERE s.token = %s AND s.revoked = FALSE
+                """,
+                (token,),
+            )
+            row = cur.fetchone()
+            if not row or not row["active"]:
+                raise HTTPException(401, "Invalid or revoked token")
+            enforced_location_id = row["location_id"]
 
     if not body.orders:
         return {"accepted": [], "skipped": []}
@@ -10289,16 +10294,16 @@ import sdui
 from sdui.notify import fillcoff_push, tables_push
 from sdui import dining_tables, sync_state, code_push
 
-from sdui.integration import pooled_connections
-from sdui import nexora
+from sdui.integration import cart_access, pooled_connections
+from sdui import printers
 
 sdui_conn = pooled_connections(app, DATABASE_URL)
-sdui_cart = nexora.mount(app, sdui_conn, _extract_bearer, _is_past_grace, _grace_period_days,
-                         _dashboard_scope_ids, demo_seed.is_demo_username)
+sdui_cart = cart_access(sdui_conn, _extract_bearer, _is_past_grace, _grace_period_days)
 sdui.mount(app, get_conn=sdui_conn, cart_dep=sdui_cart, admin_dep=require_dashboard_admin,
            push=fillcoff_push(sdui_conn))
 dining_tables.mount(app, get_conn=sdui_conn, cart_dep=sdui_cart,
                     admin_dep=require_dashboard_admin, push=tables_push(sdui_conn))
 sync_state.mount(app, get_conn=sdui_conn, cart_dep=sdui_cart)
+printers.mount(app, get_conn=sdui_conn, cart_dep=sdui_cart)
 code_push.mount(app, get_conn=get_conn, api_token=API_TOKEN,
                 extract_bearer=_extract_bearer, require_admin78=require_admin78)
