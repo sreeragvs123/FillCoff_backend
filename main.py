@@ -22,6 +22,7 @@ from datetime import datetime, timezone, timedelta
 from typing import List, Optional, Annotated, Dict, Any
 
 import psycopg2
+import mobile
 from psycopg2.extras import RealDictCursor
 from dotenv import load_dotenv
 from fastapi import FastAPI, Depends, HTTPException, Header, Request, Query
@@ -298,13 +299,18 @@ async def request_logger(request: Request, call_next):
 def _extract_bearer(authorization: Optional[str]) -> str:
     if not authorization or not authorization.startswith("Bearer "):
         raise HTTPException(401, "Missing Bearer token")
-    return authorization[7:]
+    token = authorization[7:]
+    if token.startswith(mobile.PREFIX):
+        mobile.check_session(sdui_conn, token, _is_past_grace, _grace_period_days)
+    return token
 
 
 def verify_token(authorization: Annotated[Optional[str], Header()] = None):
     """Accept either the shared API_TOKEN (dashboard, admin scripts) or a
     valid non-revoked cart session token issued via /v1/cart/login."""
     token = _extract_bearer(authorization)
+    if token.startswith(mobile.PREFIX):
+        raise HTTPException(403, "Use location-scoped mobile endpoints")
     if token == API_TOKEN:
         return True
     with get_conn() as conn:
@@ -670,7 +676,7 @@ def root():
 def cart_login(body: CartLoginIn, request: Request):
     """Validate cart credentials, issue a session token, return location context.
     No bearer required — this IS how a cart gets its bearer.
-    Admin users (role='admin78') have no location — response fields will be null."""
+    Nexora can request a development cart for authenticated admins."""
     _login_rate_limit(f"{body.username}|{request.client.host if request.client else '?'}")
     with get_conn() as conn:
         cur = conn.cursor(cursor_factory=RealDictCursor)
@@ -693,7 +699,11 @@ def cart_login(body: CartLoginIn, request: Request):
         if row["expiry_date"] and _is_past_grace(row["expiry_date"], _grace_period_days(cur)):
             raise HTTPException(403, "This account has expired. Contact admin.")
 
-        token = "cs_" + secrets.token_urlsafe(32)
+        prefix = "cs_"
+        if request.headers.get("x-nexora-client") == "pos" and row["role"] == "admin78":
+            row = mobile.test_cart(cur, row)
+            prefix = mobile.PREFIX
+        token = prefix + secrets.token_urlsafe(32)
         cur.execute(
             "INSERT INTO cart_sessions_test (token, user_id) VALUES (%s, %s)",
             (token, row["id"]),
@@ -10305,5 +10315,6 @@ dining_tables.mount(app, get_conn=sdui_conn, cart_dep=sdui_cart,
                     admin_dep=require_dashboard_admin, push=tables_push(sdui_conn))
 sync_state.mount(app, get_conn=sdui_conn, cart_dep=sdui_cart)
 printers.mount(app, get_conn=sdui_conn, cart_dep=sdui_cart)
+mobile.mount(app, get_conn=sdui_conn, cart_dep=sdui_cart)
 code_push.mount(app, get_conn=get_conn, api_token=API_TOKEN,
                 extract_bearer=_extract_bearer, require_admin78=require_admin78)
