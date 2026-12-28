@@ -92,7 +92,7 @@ def env():
         cur.execute("DROP TABLE IF EXISTS sdui_audit_test, sdui_reports_test, sdui_devices_test, sdui_releases_test,"
                     " sdui_profiles_test, sdui_client_locations_test, sdui_versions_test, sdui_screens_test,"
                     " cart_users_test, locations_test CASCADE")
-        cur.execute("CREATE TABLE locations_test (id INT PRIMARY KEY, is_dev BOOL, is_demo BOOL)")
+        cur.execute("CREATE TABLE locations_test (id INT PRIMARY KEY, is_dev BOOL, is_demo BOOL, name TEXT DEFAULT 'Test location')")
         cur.execute("INSERT INTO locations_test VALUES (10,true,false),(20,true,false),(30,true,false)")
         cur.execute("CREATE TABLE cart_users_test (id SERIAL PRIMARY KEY, username TEXT UNIQUE NOT NULL, "
                     "location_id INTEGER, active BOOLEAN NOT NULL DEFAULT TRUE, role TEXT NOT NULL DEFAULT 'cart')")
@@ -394,3 +394,31 @@ def test_14_deactivate_release_nudges_its_audience(env):
     pushes.clear()
     assert cl.post(f"/v1/dashboard/ui/releases/{rid}/deactivate", json={}).json()["ok"]
     assert pushes == [{"location_ids": [10], "environment": "development"}]
+
+
+@needs_db
+def test_studio_parallel_saves_and_inspector(env):
+    from concurrent.futures import ThreadPoolExecutor
+
+    client = env["client"]
+    url = "/v1/dashboard/ui/screens/studio_test"
+    body = {"title": "Test", "tree": {"type": "text", "value": "Test"}, "expected_version": 0}
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        responses = list(pool.map(lambda _: client.put(url, json=body), range(2)))
+    assert sorted(r.status_code for r in responses) == [200, 409]
+    assert client.put(url, json={**body, "expected_version": 1}).json()["version"] == 2
+    assert client.put(url, json={**body, "expected_version": 1, "title": "stale"}).status_code == 409
+    assert len(client.get(url + "/versions").json()) == 2
+    user = client.get("/v1/dashboard/ui/users/1/effective").json()["user"]
+    assert user["environment"] == "development" and user["location_name"] == "Test location"
+
+
+def test_studio_invalid_selector_types_return_validation_errors():
+    from sdui.validator import validate
+
+    for kind, tree in [
+        ("nav", {"tabs": [{"route": "pos", "label": "POS", "screen": []}], "initial": {}}),
+        ("screen", {"type": "button", "label": "X", "on_tap": {"type": "run", "name": []}}),
+        ("screen", {"type": "button", "label": "X", "on_tap": {"type": "call_api", "method": {}, "path": "/v1/test"}}),
+    ]:
+        assert validate(kind, tree, frozenset({"pos"}))[1]

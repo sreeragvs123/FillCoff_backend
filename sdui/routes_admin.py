@@ -43,6 +43,7 @@ class Audience(BaseModel):
 
 
 class ScreenIn(BaseModel):
+    expected_version: Optional[int] = Field(None, ge=0)  # zero means create only
     title: str = Field(min_length=1, max_length=80)
     kind: Literal["screen", "nav", "theme"] = "screen"
     tree: Dict[str, Any]
@@ -126,7 +127,7 @@ def build(ctx: Ctx) -> APIRouter:
             needed = max(_check(cur, body.kind, body.tree), body.min_shell_version)
             try:
                 v = store.save_version(cur, screen_id, body.kind, body.title, body.tree,
-                                       body.note, caller["username"], needed)
+                                       body.note, caller["username"], needed, body.expected_version)
             except store.Conflict as e:
                 raise HTTPException(409, str(e))
             conn.commit()

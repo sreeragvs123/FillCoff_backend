@@ -101,12 +101,12 @@ class _Walk:
             self.err(path, "navigate.to must be a route like 'today' or 'inventory/grn'")
         if t == "run":
             name = a.get("name")
-            if name not in R.RUN_NAMES:
+            if not isinstance(name, str) or name not in R.RUN_NAMES:
                 self.err(path, f"run.name must be one of {sorted(R.RUN_NAMES)}")
             elif name in _MUST_CONFIRM and a.get("confirm") is not True:
                 self.err(path, f"run '{name}' must set confirm: true")
         if t == "call_api":
-            if a.get("method") not in _METHODS:
+            if not isinstance(a.get("method"), str) or a.get("method") not in _METHODS:
                 self.err(path, f"call_api.method must be one of {sorted(_METHODS)}")
             if not _safe_path(a.get("path")):
                 self.err(path, "call_api.path must be a backend path starting with /v1/")
@@ -150,9 +150,9 @@ class _Walk:
                 routes.add(route)
             if not (isinstance(t.get("label"), str) and t["label"].strip()):
                 self.err(p, "tab.label required")
-            if t.get("screen") not in known:
+            if not isinstance(t.get("screen"), str) or t.get("screen") not in known:
                 self.err(p, f"tab.screen {t.get('screen')!r} is not a known screen")
-        if tree.get("initial") not in routes:
+        if not isinstance(tree.get("initial"), str) or tree.get("initial") not in routes:
             self.err("$.initial", "initial must match one of the tab routes")
 
 

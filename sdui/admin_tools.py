@@ -191,7 +191,9 @@ def build(ctx: Ctx) -> APIRouter:
         Writes nothing (no device heartbeat) and needs no cart token."""
         with ctx.get_conn() as conn:
             cur = _cur(conn)
-            cur.execute("SELECT id, username, location_id, active FROM cart_users_test WHERE id = %s", (user_id,))
+            cur.execute("SELECT u.id, u.username, u.role, u.location_id, u.active, l.name AS location_name "
+                        "FROM cart_users_test u LEFT JOIN locations_test l ON l.id = u.location_id "
+                        "WHERE u.id = %s", (user_id,))
             row = cur.fetchone()
             if not row:
                 raise HTTPException(404, f"cart user {user_id} not found")
@@ -240,6 +242,7 @@ def build(ctx: Ctx) -> APIRouter:
             items.append({
                 "id": sid, "kind": kind, "served": served,
                 "version": win["version"] if win else None,
+                "min_shell_version": win["min_shell_version"] if win else None,
                 "tree_hash": win["tree_hash"] if win else None,
                 "release_id": win["release_id"] if win else None,
                 "if_not_served_cart_uses": None if served else fallback[kind],
@@ -278,7 +281,8 @@ def build(ctx: Ctx) -> APIRouter:
 
         return {
             "user": {"user_id": user_id, "username": row["username"], "active": row["active"],
-                     "location_id": row["location_id"], "scope_id": scope},
+                     "location_id": row["location_id"], "scope_id": scope,
+                     "location_name": row["location_name"], "environment": u["env"], "role": row["role"]},
             "profile": {"client": client,
                         "client_source": ("user_profile" if prof.get("client_key")
                                           else "location_mapping" if mapped else "default"),

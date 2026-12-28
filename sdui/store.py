@@ -38,7 +38,7 @@ def screen_ids(cur) -> frozenset:
 
 
 def save_version(cur, screen_id: str, kind: str, title: str, tree: Any,
-                 note: Optional[str], actor: str, min_shell: int) -> int:
+                 note: Optional[str], actor: str, min_shell: int, expected_version: Optional[int] = None) -> int:
     cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (f"sdui:{screen_id}",))
     cur.execute("SELECT kind FROM sdui_screens_test WHERE id = %s", (screen_id,))
     row = cur.fetchone()
@@ -49,6 +49,9 @@ def save_version(cur, screen_id: str, kind: str, title: str, tree: Any,
         "ON CONFLICT (id) DO UPDATE SET title = EXCLUDED.title", (screen_id, kind, title))
     cur.execute("SELECT COALESCE(MAX(version), 0) + 1 AS v FROM sdui_versions_test WHERE screen_id = %s", (screen_id,))
     version = cur.fetchone()["v"]
+    # Check inside the same transaction and per-screen lock used by all writers.
+    if expected_version is not None and expected_version != version - 1:
+        raise Conflict(f"Expected v{expected_version}, found v{version - 1}. Compare the latest version before saving.")
     cur.execute(
         "INSERT INTO sdui_versions_test (screen_id, version, tree, tree_hash, min_shell_version, note, created_by) "
         "VALUES (%s,%s,%s,%s,%s,%s,%s)",
