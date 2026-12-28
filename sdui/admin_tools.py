@@ -70,7 +70,7 @@ def resolve(rows: List[dict], u: dict) -> Dict[str, dict]:
     for r in rows:
         if r["min_shell_version"] > u["shell"]:
             continue
-        if not store._matches(r, u["user_id"], u["location_id"], u["client"], u["role"]):
+        if not store._matches(r, u["user_id"], u["location_id"], u["client"], u["role"], u.get("env")):
             continue
         best = out.get(r["screen_id"])
         if best is None or store._specificity(r["audience"]) > store._specificity(best["audience"]):
@@ -81,7 +81,7 @@ def resolve(rows: List[dict], u: dict) -> Dict[str, dict]:
 def audience_hits(audience: dict, u: dict) -> bool:
     """Audience only, ignoring rollout % (bucket is always < 100)."""
     return store._matches({"audience": audience, "screen_id": "", "rollout_pct": 100},
-                          u["user_id"], u["location_id"], u["client"], u["role"])
+                          u["user_id"], u["location_id"], u["client"], u["role"], u.get("env"))
 
 
 def classify(r: dict, winner: Optional[dict], u: dict) -> Dict[str, str]:
@@ -109,8 +109,9 @@ def classify(r: dict, winner: Optional[dict], u: dict) -> Dict[str, str]:
 def _load_users(cur, ctx: Ctx, *, active_only: bool = True) -> List[dict]:
     """Cart contexts in bulk: the same client/role/scope the cart endpoints derive per request."""
     cur.execute("SELECT id, username, location_id, active FROM cart_users_test"
-                + (" WHERE active" if active_only else "") + " ORDER BY id")
+                + " WHERE role = 'cart'" + (" AND active" if active_only else "") + " ORDER BY id")
     users = cur.fetchall()
+    envs = store.environments(cur)
     cur.execute("SELECT location_id, client_key FROM sdui_client_locations_test")
     loc_client = {r["location_id"]: r["client_key"] for r in cur.fetchall()}
     cur.execute("SELECT user_id, client_key, ui_role FROM sdui_profiles_test")
@@ -125,6 +126,7 @@ def _load_users(cur, ctx: Ctx, *, active_only: bool = True) -> List[dict]:
         known = bool(d and d.get("shell_version"))
         out.append({
             "user_id": x["id"], "username": x["username"], "active": x["active"], "location_id": scope,
+            "env": envs.get(scope),
             "client": p.get("client_key") or loc_client.get(scope) or store.DEFAULT_CLIENT,
             "role": p.get("ui_role") or store.DEFAULT_ROLE,
             "device": d, "shell_known": known, "shell": d["shell_version"] if known else UNKNOWN_SHELL,
@@ -170,6 +172,7 @@ def _compare(expected: Dict[str, dict], reported: Dict[str, Any]) -> List[dict]:
 class DeactivateIn(BaseModel):
     reason: Optional[str] = Field(None, max_length=100)
     notify: bool = True
+    all_environments: bool = False  # required for releases made before environments
 
 
 # ───────────────────────────────────────── router ─────────────────────────────────────────
@@ -214,7 +217,7 @@ def build(ctx: Ctx) -> APIRouter:
                 shell, shell_src = _latest_shell(), "assumed_latest"
 
             u = {"user_id": user_id, "username": row["username"], "location_id": scope,
-                 "client": client, "role": role, "shell": shell}
+                 "client": client, "role": role, "shell": shell, "env": store.environment_of(cur, scope)}
             rows = _active_rows(cur)
             eff = resolve(rows, u)
             real = store.effective_for(cur, user_id, scope, shell, client, role)  # what the cart endpoint computes
@@ -425,7 +428,7 @@ def build(ctx: Ctx) -> APIRouter:
             warnings.append(f"{unk} targeted cart(s) never reported their app version; assumed able to render it")
         nav_missing: List[str] = []
         if tree:
-            have = {x["screen_id"] for x in rows if x["kind"] == "screen"}
+            have = {x["screen_id"] for x in rows if x["kind"] == "screen" and x["audience"].get("environment") in (None, body.audience.environment)}
             for tab in tree.get("tabs", []):
                 if tab.get("screen") not in have:
                     nav_missing.append(tab.get("screen"))
@@ -502,6 +505,9 @@ def build(ctx: Ctx) -> APIRouter:
                 raise HTTPException(404, f"release {release_id} not found")
             if not rel["active"]:
                 raise HTTPException(409, f"release {release_id} is already inactive")
+            if not rel["audience"].get("environment") and not body.all_environments:
+                raise HTTPException(409, "this release predates environments and serves all of them; "
+                                         "send all_environments=true to deactivate it")
             sid = rel["screen_id"]
             rows = _active_rows(cur)
             users = _load_users(cur, ctx)

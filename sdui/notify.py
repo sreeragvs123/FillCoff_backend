@@ -43,7 +43,9 @@ def nudge(get_conn, actor: str, audience: dict) -> None:
         data = {"action": "ui-changed", "ts": str(int(time.time()))}
         by = f"ui:{actor}"
         ids = audience.get("cart_user_ids")
-        if audience.get("all"):
+        if audience.get("environment"):
+            ids = None
+        if audience.get("all") and not audience.get("environment"):
             with get_conn() as conn:
                 cur = conn.cursor()
                 cur.execute("SELECT DISTINCT user_id FROM cart_fcm_tokens_test")

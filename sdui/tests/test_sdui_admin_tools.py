@@ -91,9 +91,11 @@ def env():
         cur = c.cursor()
         cur.execute("DROP TABLE IF EXISTS sdui_audit_test, sdui_reports_test, sdui_devices_test, sdui_releases_test,"
                     " sdui_profiles_test, sdui_client_locations_test, sdui_versions_test, sdui_screens_test,"
-                    " cart_users_test CASCADE")
+                    " cart_users_test, locations_test CASCADE")
+        cur.execute("CREATE TABLE locations_test (id INT PRIMARY KEY, is_dev BOOL, is_demo BOOL)")
+        cur.execute("INSERT INTO locations_test VALUES (10,true,false),(20,true,false),(30,true,false)")
         cur.execute("CREATE TABLE cart_users_test (id SERIAL PRIMARY KEY, username TEXT UNIQUE NOT NULL, "
-                    "location_id INTEGER, active BOOLEAN NOT NULL DEFAULT TRUE)")
+                    "location_id INTEGER, active BOOLEAN NOT NULL DEFAULT TRUE, role TEXT NOT NULL DEFAULT 'cart')")
         for i, (loc, act) in enumerate([(10, True), (10, True), (20, True), (20, True), (30, True), (30, True),
                                         (30, False)], start=1):
             cur.execute("INSERT INTO cart_users_test (username, location_id, active) VALUES (%s,%s,%s)",
@@ -133,6 +135,7 @@ def _save(e, sid, tree, kind="screen", min_shell=1):
 
 
 def _publish(e, sid, v, aud, pct=100):
+    aud = {**aud, "environment": "development"}
     c, cur = _cur(e)
     rid = e["store"].publish(cur, sid, v, aud, pct, "tester")
     c.commit()
@@ -169,7 +172,7 @@ def test_02_resolver_matches_store_for_every_cart(env):
         for shell in (1, 2, 3, 10_000):
             client, role = env["store"].resolve_profile(cur, uid, loc)
             real = env["store"].effective_for(cur, uid, loc, shell, client, role)
-            mine = at.resolve(rows, {"user_id": uid, "location_id": loc, "client": client, "role": role, "shell": shell})
+            mine = at.resolve(rows, {"user_id": uid, "location_id": loc, "client": client, "role": role, "shell": shell, "env": "development"})
             assert {k: v["version"] for k, v in real.items()} == {k: v["version"] for k, v in mine.items()}, (uid, shell)
     c.close()
 
@@ -301,9 +304,12 @@ def test_09_sync_status(env):
 @needs_db
 def test_10_reports(env):
     cl = env["client"]
+    env["pushes"].clear()
     for uid in (1, 2, 3):
-        cl.post("/v1/ui/report", headers={"X-Test-User": str(uid)},
+        response = cl.post("/v1/ui/report", headers={"X-Test-User": str(uid)},
                 json={"screen_id": "settings", "version": 2, "error": f"boom {uid}"})
+        assert response.json()["auto_rolled_back"] is (uid == 3)
+    assert env["pushes"] == [{"location_ids": [10], "environment": "development"}]
     r = cl.get("/v1/dashboard/ui/reports", params={"screen_id": "settings"}).json()
     g = r["by_version"][0]
     assert (g["screen_id"], g["version"], g["reports"], g["carts"]) == ("settings", 2, 3, 3)
@@ -367,17 +373,17 @@ def test_13_rollback_nudges_only_the_affected_carts(env):
     assert cl.post(R + "/publish", json={"version": 2, "audience": {"cart_user_ids": [1]}}).status_code == 200  # only cart 1
     pushes.clear()
     out = cl.post(R + "/rollback", json={}).json()          # switches off the newest release (cart 1's v2)
-    assert out["rolled_back_version"] == 2 and out["affected_audience"] == {"cart_user_ids": [1]}
+    assert out["rolled_back_version"] == 2 and out["affected_audience"] == {"cart_user_ids": [1], "environment": "development"}
     assert out["affected_carts"] == 1 and out["notified"] is True
-    assert pushes == [{"cart_user_ids": [1]}]                # NOT {"all": True}
+    assert pushes == [{"cart_user_ids": [1], "environment": "development"}]                # NOT {"all": True, "environment": "development"}
     pushes.clear()
     out = cl.post(R + "/rollback", json={"notify": False}).json()   # now the 'all' release
-    assert out["affected_audience"] == {"all": True} and out["affected_carts"] == 6 and out["notified"] is False
+    assert out["affected_audience"] == {"all": True, "environment": "development"} and out["affected_carts"] == 6 and out["notified"] is False
     assert pushes == []                                       # notify:false sends nothing
     assert cl.post(R + "/rollback", json={}).status_code == 404     # nothing active left
     pushes.clear()
     out = cl.post(R + "/rollback", json={"to_version": 1}).json()  # re-release v1 to everyone -> everyone is nudged
-    assert out["rolled_back_version"] == 1 and pushes == [{"all": True}]
+    assert out["rolled_back_version"] == 1 and pushes == [{"all": True, "environment": "development"}]
 
 
 @needs_db
@@ -387,4 +393,4 @@ def test_14_deactivate_release_nudges_its_audience(env):
                   json={"version": 1, "audience": {"location_ids": [10]}}).json()["release_id"]
     pushes.clear()
     assert cl.post(f"/v1/dashboard/ui/releases/{rid}/deactivate", json={}).json()["ok"]
-    assert pushes == [{"location_ids": [10]}]
+    assert pushes == [{"location_ids": [10], "environment": "development"}]

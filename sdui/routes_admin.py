@@ -17,6 +17,7 @@ _Key = Annotated[str, Field(pattern=r"^[a-z][a-z0-9_]{1,30}$")]
 
 class Audience(BaseModel):
     """all carts | specific carts | any AND-combination of locations / clients / roles."""
+    environment: Literal["development", "demo", "production"] = "development"
     all: bool = False
     location_ids: Optional[List[int]] = Field(None, min_length=1, max_length=500)
     cart_user_ids: Optional[List[int]] = Field(None, min_length=1, max_length=500)
@@ -36,7 +37,9 @@ class Audience(BaseModel):
         return self
 
     def as_dict(self) -> dict:
-        return {"all": True} if self.all else self.model_dump(exclude_none=True, exclude={"all"})
+        if self.all:
+            return {"all": True, "environment": self.environment}
+        return self.model_dump(exclude_none=True, exclude={"all"})
 
 
 class ScreenIn(BaseModel):
@@ -71,6 +74,7 @@ class PublishIn(BaseModel):
 
 class RollbackIn(BaseModel):
     to_version: Optional[int] = Field(None, ge=1)
+    environment: Literal["development", "demo", "production"] = "development"
     notify: bool = True
 
 
@@ -87,14 +91,15 @@ def build(ctx: Ctx) -> APIRouter:
             raise HTTPException(422, {"errors": errors})
         return needed
 
-    def _nav_missing_screens(cur, screen_id: str, version: int) -> List[str]:
+    def _nav_missing_screens(cur, screen_id: str, version: int, env: str) -> List[str]:
         """For a nav version: tab screens that have no active release (carts would lose those tabs)."""
         cur.execute("SELECT kind FROM sdui_screens_test WHERE id = %s", (screen_id,))
         row = cur.fetchone()
         if not row or row["kind"] != "nav":
             return []
         tabs = (store.get_tree(cur, screen_id, version) or {}).get("tabs") or []
-        cur.execute("SELECT DISTINCT screen_id FROM sdui_releases_test WHERE active")
+        cur.execute("SELECT DISTINCT screen_id FROM sdui_releases_test WHERE active "
+                    "AND COALESCE(audience->>'environment', %s) = %s", (env, env))
         live = {x["screen_id"] for x in cur.fetchall()}
         return sorted({t.get("screen") for t in tabs if t.get("screen") not in live})
 
@@ -160,7 +165,7 @@ def build(ctx: Ctx) -> APIRouter:
                         "matched_carts": 0, "audience": aud,
                         "hint": "check the ids (cart_user_ids / location_ids / clients / roles), or send \"force\": true"})
                 warnings.append("audience matches no active cart user (published anyway: force)")
-            missing = _nav_missing_screens(cur, screen_id, body.version)
+            missing = _nav_missing_screens(cur, screen_id, body.version, body.audience.environment)
             if missing:
                 if not body.force:
                     raise HTTPException(422, {
@@ -216,7 +221,7 @@ def build(ctx: Ctx) -> APIRouter:
         with ctx.get_conn() as conn:
             cur = _cur(conn)
             try:
-                v, aud = store.rollback(cur, screen_id, body.to_version, caller["username"])
+                v, aud = store.rollback(cur, screen_id, body.to_version, caller["username"], body.environment)
             except LookupError as e:
                 raise HTTPException(404, str(e))
             affected = len(store.matching_user_ids(cur, aud))

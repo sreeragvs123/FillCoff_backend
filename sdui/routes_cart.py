@@ -167,10 +167,11 @@ def build(ctx: Ctx) -> APIRouter:
                         (body.screen_id, body.version))
             if not cur.fetchone():
                 raise HTTPException(404, "Unknown screen version")
-            rolled = store.record_report(cur, caller["user_id"], body.screen_id, body.version, body.error)
+            audiences = store.record_report(cur, caller["user_id"], body.screen_id, body.version, body.error)
             conn.commit()
-        if rolled and ctx.push:
-            bg.add_task(ctx.push, "auto_rollback", {"all": True})
-        return {"ok": True, "auto_rolled_back": rolled}
+        if ctx.push:
+            for audience in audiences:
+                bg.add_task(ctx.push, "auto_rollback", audience)
+        return {"ok": True, "auto_rolled_back": bool(audiences)}
 
     return r

@@ -69,7 +69,8 @@ def publish(cur, screen_id: str, version: int, audience: dict, pct: int, actor: 
     return rid
 
 
-def rollback(cur, screen_id: str, to_version: Optional[int], actor: str) -> Tuple[int, dict]:
+def rollback(cur, screen_id: str, to_version: Optional[int], actor: str,
+             environment: str = "development") -> Tuple[int, dict]:
     """Returns (version, audience_to_nudge).
     No target: deactivate the newest active release (the previous one resurfaces); only that
     release's audience sees a change, so only it is nudged.
@@ -77,19 +78,21 @@ def rollback(cur, screen_id: str, to_version: Optional[int], actor: str) -> Tupl
     if to_version is None:
         cur.execute(
             "UPDATE sdui_releases_test SET active = FALSE, deactivated_at = NOW(), deactivated_reason = 'rollback' "
-            "WHERE id = (SELECT id FROM sdui_releases_test WHERE screen_id = %s AND active ORDER BY id DESC LIMIT 1) "
-            "RETURNING version, audience", (screen_id,))
+            "WHERE id = (SELECT id FROM sdui_releases_test WHERE screen_id = %s AND active "
+            "AND audience->>'environment' = %s ORDER BY id DESC LIMIT 1) "
+            "RETURNING version, audience", (screen_id, environment))
         row = cur.fetchone()
         if not row:
-            raise LookupError("no active release to roll back")
+            raise LookupError(f"no active {environment} release to roll back")
         audit(cur, actor, "rollback", screen_id, row["version"], {"audience": row["audience"]})
         return row["version"], row["audience"]
     cur.execute(
         "UPDATE sdui_releases_test SET active = FALSE, deactivated_at = NOW(), deactivated_reason = 'rollback' "
-        "WHERE screen_id = %s AND active", (screen_id,))
-    publish(cur, screen_id, to_version, {"all": True}, 100, actor)
+        "WHERE screen_id = %s AND active AND audience->>'environment' = %s", (screen_id, environment))
+    aud = {"all": True, "environment": environment}
+    publish(cur, screen_id, to_version, aud, 100, actor)
     audit(cur, actor, "rollback", screen_id, to_version, {"to_version": to_version})
-    return to_version, {"all": True}
+    return to_version, aud
 
 
 # ── resolution (what a given cart should run) ──
@@ -113,9 +116,27 @@ def resolve_profile(cur, user_id: int, location_id: Optional[int]) -> Tuple[str,
     return row.get("client_key") or DEFAULT_CLIENT, row.get("ui_role") or DEFAULT_ROLE
 
 
+_ENV_SQL = ("SELECT id, CASE WHEN is_demo THEN 'demo' WHEN is_dev THEN 'development' "
+            "ELSE 'production' END AS env FROM locations_test")
+
+
+def environments(cur) -> Dict[int, str]:
+    cur.execute(_ENV_SQL)
+    return {r["id"]: r["env"] for r in cur.fetchall()}
+
+
+def environment_of(cur, location_id: Optional[int]) -> Optional[str]:
+    """None = no valid location: only releases that predate environments apply."""
+    cur.execute(_ENV_SQL + " WHERE id = %s", (location_id,))
+    row = cur.fetchone()
+    return row["env"] if row else None
+
+
 def _matches(r: dict, user_id: int, location_id: Optional[int],
-             client: str = DEFAULT_CLIENT, role: str = DEFAULT_ROLE) -> bool:
+             client: str = DEFAULT_CLIENT, role: str = DEFAULT_ROLE, env: Optional[str] = None) -> bool:
     a = r["audience"] or {}
+    if a.get("environment") and a["environment"] != env:
+        return False
     if a.get("all"):
         ok = True
     elif "cart_user_ids" in a:
@@ -160,9 +181,11 @@ def effective_for(cur, user_id: int, location_id: Optional[int], shell_version: 
         "(NOT (r.audience ? 'roles') OR r.audience @> %s))) ORDER BY r.id DESC",
         (shell_version, Json({"all": True}), Json({"cart_user_ids": [user_id]}),
          Json({"location_ids": [location_id]}), Json({"clients": [client]}), Json({"roles": [role]})))
+    rows = cur.fetchall()
+    env = environment_of(cur, location_id)
     out: Dict[str, dict] = {}
-    for r in cur.fetchall():  # newest first
-        if r["min_shell_version"] > shell_version or not _matches(r, user_id, location_id, client, role):
+    for r in rows:  # newest first
+        if r["min_shell_version"] > shell_version or not _matches(r, user_id, location_id, client, role, env):
             continue
         cur_best = out.get(r["screen_id"])
         if cur_best is None or _specificity(r["audience"]) > _specificity(cur_best["audience"]):
@@ -172,8 +195,9 @@ def effective_for(cur, user_id: int, location_id: Optional[int], shell_version: 
 
 def matching_user_ids(cur, audience: dict) -> List[int]:
     """Active cart users a release audience reaches (used to aim the FCM nudge)."""
-    cur.execute("SELECT id, location_id FROM cart_users_test WHERE active")
+    cur.execute("SELECT id, location_id FROM cart_users_test WHERE active AND role = 'cart'")
     users = cur.fetchall()
+    envs = environments(cur)
     cur.execute("SELECT location_id, client_key FROM sdui_client_locations_test")
     loc_client = {r["location_id"]: r["client_key"] for r in cur.fetchall()}
     cur.execute("SELECT user_id, client_key, ui_role FROM sdui_profiles_test")
@@ -184,7 +208,7 @@ def matching_user_ids(cur, audience: dict) -> List[int]:
         p = prof.get(u["id"]) or {}
         client = p.get("client_key") or loc_client.get(u["location_id"]) or DEFAULT_CLIENT
         role = p.get("ui_role") or DEFAULT_ROLE
-        if _matches(probe, u["id"], u["location_id"], client, role):
+        if _matches(probe, u["id"], u["location_id"], client, role, envs.get(u["location_id"])):
             out.append(u["id"])
     return out
 
@@ -254,26 +278,36 @@ def ack_device(cur, user_id: int, username: Optional[str], scope_id: Optional[in
         (user_id, username, scope_id, shell_version, manifest_hash, Json(screens), error))
 
 
-def record_report(cur, user_id: int, screen_id: str, version: int, error: Optional[str]) -> bool:
-    """Store a render failure. When enough DISTINCT carts fail the same version
-    within an hour, deactivate its releases. Returns True if that happened."""
+def record_report(cur, user_id: int, screen_id: str, version: int, error: Optional[str]) -> List[dict]:
+    """Return the distinct audiences deactivated by this render failure."""
     # Serialize only failures of the same version to avoid missing a concurrent threshold crossing.
     cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s), %s)", (screen_id, version))
     cur.execute("INSERT INTO sdui_reports_test (user_id, screen_id, version, error) VALUES (%s,%s,%s,%s)",
                 (user_id, screen_id, version, (error or "")[:500]))
+    cur.execute("SELECT location_id FROM cart_users_test WHERE id = %s", (user_id,))
+    env = environment_of(cur, (cur.fetchone() or {}).get("location_id"))
     cur.execute(
-        "SELECT COUNT(DISTINCT user_id) AS n FROM sdui_reports_test "
-        "WHERE screen_id = %s AND version = %s AND created_at > NOW() - INTERVAL '1 hour'", (screen_id, version))
+        "SELECT COUNT(DISTINCT rp.user_id) AS n FROM sdui_reports_test rp "
+        "JOIN cart_users_test u ON u.id = rp.user_id "
+        f"LEFT JOIN ({_ENV_SQL}) e ON e.id = u.location_id "
+        "WHERE rp.screen_id = %s AND rp.version = %s AND rp.created_at > NOW() - INTERVAL '1 hour' "
+        "AND e.env IS NOT DISTINCT FROM %s", (screen_id, version, env))
     n = cur.fetchone()["n"]
     if n < int(os.environ.get("SDUI_AUTO_ROLLBACK_FAILS", "3")):
-        return False
+        return []
     cur.execute(
         "UPDATE sdui_releases_test SET active = FALSE, deactivated_at = NOW(), deactivated_reason = 'auto_rollback' "
-        "WHERE screen_id = %s AND version = %s AND active RETURNING id", (screen_id, version))
-    if not cur.fetchall():
-        return False
-    audit(cur, "system", "auto_rollback", screen_id, version, {"distinct_failures": n})
-    return True
+        "WHERE screen_id = %s AND version = %s AND active "
+        "AND (audience->>'environment' = %s OR (NOT audience ? 'environment' AND %s = 'production')) "
+        "RETURNING audience", (screen_id, version, env, env))
+    audiences = []
+    for row in cur.fetchall():
+        if row["audience"] not in audiences:
+            audiences.append(row["audience"])
+    if audiences:
+        audit(cur, "system", "auto_rollback", screen_id, version,
+              {"distinct_failures": n, "environment": env})
+    return audiences
 
 
 # ── dashboard reads ──
