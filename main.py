@@ -10318,3 +10318,6 @@ printers.mount(app, get_conn=sdui_conn, cart_dep=sdui_cart)
 mobile.mount(app, get_conn=sdui_conn, cart_dep=sdui_cart)
 code_push.mount(app, get_conn=get_conn, api_token=API_TOKEN,
                 extract_bearer=_extract_bearer, require_admin78=require_admin78)
+
+import studio
+studio.mount(app, get_conn=get_conn, admin_dep=require_admin78)
