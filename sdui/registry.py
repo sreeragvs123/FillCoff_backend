@@ -24,6 +24,11 @@ def _s(since: int, props: str = "", required: str = "", children: bool = False) 
 # Props any component may carry (layout + conditional visibility).
 COMMON = frozenset("id padding margin flex width height bg visible_if".split())
 
+REPORT_FLAGS = frozenset(
+    "show_sales show_orders show_payment_breakdown show_items_sold show_recent_orders show_export".split()
+)
+REPORT_PROPS = REPORT_FLAGS | {"card_columns"}
+
 COMPONENTS: Dict[str, Spec] = {
     # ── layout / basic ──
     "column": _s(1, "gap align justify scroll", children=True),
@@ -42,7 +47,7 @@ COMPONENTS: Dict[str, Spec] = {
     # ── smart components (POS app) ──
     "order_review": _s(1),
     "dashboard_report": _s(1, "ranges"),
-    "report_page": _s(2),
+    "report_page": Spec(2, REPORT_PROPS),
     "catalog_editor": _s(1),
     "settings_page": _s(1),
     "tax_settings": _s(1),

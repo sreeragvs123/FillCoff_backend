@@ -58,6 +58,16 @@ class _Walk:
         self.since = max(self.since, spec.since)
         extra = R.COMMON | ({"children"} if spec.children else frozenset())
         allowed = self._check_props(n, spec, extra, path, t)
+        if t == "report_page" and R.REPORT_PROPS.intersection(n):
+            self.since = max(self.since, 3)
+            for key in sorted(R.REPORT_FLAGS.intersection(n)):
+                if not isinstance(n[key], bool):
+                    self.err(f"{path}.{key}", "must be true or false")
+            cols = n.get("card_columns", 2)
+            if type(cols) is not int or cols not in (1, 2):
+                self.err(f"{path}.card_columns", "must be 1 or 2")
+            if all(n.get(key) is False for key in R.REPORT_FLAGS):
+                self.err(path, "keep at least one report section or export visible")
         for k, v in n.items():
             if k not in allowed or k == "type":
                 continue

@@ -10,6 +10,7 @@ from typing import Annotated, Any, Callable, Dict, Optional
 from psycopg2.extras import RealDictCursor
 from fastapi import Depends, FastAPI, Header
 from .dining_tables import tables_rev
+from .routes_cart import identify
 
 def _tables_rev(cur, loc: Optional[int]) -> str:
     return tables_rev(cur, loc) if loc is not None else ""
@@ -33,20 +34,21 @@ def mount(app: FastAPI, *, get_conn: Callable, cart_dep: Callable) -> None:
 
 
     @app.get("/v1/cart/sync-state", tags=["sync"])
-    def sync_state(caller=Depends(cart_dep),
+    def sync_state(caller=Depends(identify(cart_dep)),
                    x_shell_version: Annotated[int, Header(ge=1)] = 1) -> Dict[str, Any]:
         loc = caller.get("location_id")
         out: Dict[str, Any] = {"ui": None, "menu": None, "tables": None}
         ui = getattr(app.state, "sdui_manifest_etag", None)  # SDUI is optional
         with get_conn() as conn:  # one connection for all three parts
             cur = conn.cursor(cursor_factory=RealDictCursor)
-            for key, fn in (("ui", lambda: ui(caller, x_shell_version, cur) if ui else None),
-                            ("menu", lambda: _menu_version(cur, loc)),
-                            ("tables", lambda: _tables_rev(cur, loc))):
+            # Do read-only parts first so a rollback cannot erase the UI check-in.
+            for key, fn in (("menu", lambda: _menu_version(cur, loc)),
+                            ("tables", lambda: _tables_rev(cur, loc)),
+                            ("ui", lambda: ui(caller, x_shell_version, cur) if ui else None)):
                 try:
                     out[key] = fn()
                 except Exception as e:  # noqa: BLE001
-                    conn.rollback()  # a failed statement poisons the transaction
+                    conn.rollback()
                     print(f"[sync-state] {key} failed: {e}")
             conn.commit()
         return out

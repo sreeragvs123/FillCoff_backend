@@ -70,7 +70,7 @@ def resolve(rows: List[dict], u: dict) -> Dict[str, dict]:
     for r in rows:
         if r["min_shell_version"] > u["shell"]:
             continue
-        if not store._matches(r, u["user_id"], u["location_id"], u["client"], u["role"], u.get("env")):
+        if not store._matches(r, u["user_id"], u["location_id"], u["client"], u["role"], u.get("env"), u.get("terminal_id")):
             continue
         best = out.get(r["screen_id"])
         if best is None or store._specificity(r["audience"]) > store._specificity(best["audience"]):
@@ -81,7 +81,7 @@ def resolve(rows: List[dict], u: dict) -> Dict[str, dict]:
 def audience_hits(audience: dict, u: dict) -> bool:
     """Audience only, ignoring rollout % (bucket is always < 100)."""
     return store._matches({"audience": audience, "screen_id": "", "rollout_pct": 100},
-                          u["user_id"], u["location_id"], u["client"], u["role"], u.get("env"))
+                          u["user_id"], u["location_id"], u["client"], u["role"], u.get("env"), u.get("terminal_id"))
 
 
 def classify(r: dict, winner: Optional[dict], u: dict) -> Dict[str, str]:
@@ -182,7 +182,7 @@ def build(ctx: Ctx) -> APIRouter:
 
     # ── 1. what does this cart get? ────────────────────────────────────────────────────
     @r.get("/users/{user_id}/effective")
-    def effective(user_id: int,
+    def effective(user_id: int, terminal_id: Optional[str] = Query(None, pattern=r"^d_[a-z0-9]{6,48}$"),
                   shell_version: Optional[int] = Query(None, ge=1,
                                                        description="Pretend the cart runs this app shell version"),
                   _=admin):
@@ -207,8 +207,14 @@ def build(ctx: Ctx) -> APIRouter:
                 cur.execute("SELECT client_key FROM sdui_client_locations_test WHERE location_id = %s", (scope,))
                 m = cur.fetchone()
                 mapped = m["client_key"] if m else None
-            cur.execute("SELECT * FROM sdui_devices_test WHERE user_id = %s", (user_id,))
+            if not terminal_id:
+                cur.execute("SELECT * FROM sdui_devices_test WHERE user_id = %s", (user_id,))
+            else:
+                cur.execute("SELECT * FROM sdui_terminals_test WHERE user_id=%s AND terminal_id=%s AND scope_id=%s",
+                            (user_id, terminal_id, scope))
             dev = cur.fetchone()
+            if terminal_id and not dev:
+                raise HTTPException(404, "Terminal not registered for this cart")
             dev = dict(dev) if dev else None
 
             if shell_version is not None:
@@ -219,10 +225,10 @@ def build(ctx: Ctx) -> APIRouter:
                 shell, shell_src = _latest_shell(), "assumed_latest"
 
             u = {"user_id": user_id, "username": row["username"], "location_id": scope,
-                 "client": client, "role": role, "shell": shell, "env": store.environment_of(cur, scope)}
+                 "client": client, "role": role, "shell": shell, "env": store.environment_of(cur, scope), "terminal_id": terminal_id}
             rows = _active_rows(cur)
             eff = resolve(rows, u)
-            real = store.effective_for(cur, user_id, scope, shell, client, role)  # what the cart endpoint computes
+            real = store.effective_for(cur, user_id, scope, shell, client, role, terminal_id)  # what the cart endpoint computes
             verified = ({k: v["version"] for k, v in real.items()} == {k: v["version"] for k, v in eff.items()})
 
         served_nav = next((e for e in eff.values() if e["kind"] == "nav"), None)
@@ -276,7 +282,7 @@ def build(ctx: Ctx) -> APIRouter:
                       "reported_screens": dev.get("screens") or {}}
             sync = _compare(eff, dev.get("screens"))
             if any(d["status"] in ("behind", "not_reported") for d in sync):
-                warnings.append("device has not downloaded the versions listed under 'sync' yet "
+                warnings.append("device has not acknowledged the versions listed under 'sync' yet "
                                 "(offline, push missed, or app not opened since the publish)")
 
         return {
@@ -306,8 +312,8 @@ def build(ctx: Ctx) -> APIRouter:
                     _=admin):
         """Every cart that has contacted the server, compared with what it SHOULD run now.
         Statuses: behind, ahead, never_acked, has_error, stale, inactive_user.
-        Note: a cart acks what it has downloaded, even if it is holding the layout back
-        until its cart is empty, so 'in sync' means downloaded, not necessarily on screen."""
+        This legacy account summary uses the last reporting client. Use Studio devices
+        for per-installation acknowledgements and terminal-specific assignments."""
         with ctx.get_conn() as conn:
             cur = _cur(conn)
             rows = _active_rows(cur)

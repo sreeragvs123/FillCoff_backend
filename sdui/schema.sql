@@ -88,3 +88,38 @@ CREATE TABLE IF NOT EXISTS sdui_audit_test (
     detail     JSONB NOT NULL DEFAULT '{}',
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+-- Empty terminal_id represents older clients that do not send an installation ID.
+CREATE TABLE IF NOT EXISTS sdui_terminals_test (
+    user_id INTEGER NOT NULL,
+    terminal_id TEXT NOT NULL,
+    scope_id INTEGER,
+    shell_version INTEGER NOT NULL,
+    manifest_hash TEXT,
+    screens JSONB NOT NULL DEFAULT '{}',
+    last_error TEXT,
+    last_seen_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    acknowledged_at TIMESTAMPTZ,
+    PRIMARY KEY(user_id, terminal_id)
+);
+ALTER TABLE sdui_reports_test ADD COLUMN IF NOT EXISTS terminal_id TEXT;
+ALTER TABLE sdui_reports_test ADD COLUMN IF NOT EXISTS environment TEXT;
+CREATE INDEX IF NOT EXISTS idx_sdui_report_env ON sdui_reports_test(environment, id DESC);
+
+-- Studio code update telemetry. A push request is distinct from an installation report.
+ALTER TABLE sdui_terminals_test
+    ADD COLUMN IF NOT EXISTS code_release TEXT,
+    ADD COLUMN IF NOT EXISTS running_patch TEXT,
+    ADD COLUMN IF NOT EXISTS pending_patch INTEGER,
+    ADD COLUMN IF NOT EXISTS code_phase TEXT,
+    ADD COLUMN IF NOT EXISTS code_platform TEXT,
+    ADD COLUMN IF NOT EXISTS code_reported_at TIMESTAMPTZ,
+    ADD COLUMN IF NOT EXISTS code_requested_at TIMESTAMPTZ,
+    ADD COLUMN IF NOT EXISTS code_result TEXT;
+
+CREATE TABLE IF NOT EXISTS studio_settings_test (
+    environment TEXT PRIMARY KEY CHECK (environment IN ('development','demo','production')),
+    stale_hours INTEGER NOT NULL DEFAULT 24 CHECK (stale_hours BETWEEN 1 AND 720),
+    checks_enabled BOOLEAN NOT NULL DEFAULT FALSE,
+    revision INTEGER NOT NULL DEFAULT 0
+);

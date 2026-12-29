@@ -15,7 +15,7 @@ ScreenId = Annotated[str, Path(pattern=SCREEN_ID_RE)]
 _Key = Annotated[str, Field(pattern=r"^[a-z][a-z0-9_]{1,30}$")]
 
 
-class Audience(BaseModel):
+class Audience(BaseModel, extra="forbid"):
     """all carts | specific carts | any AND-combination of locations / clients / roles."""
     environment: Literal["development", "demo", "production"] = "development"
     all: bool = False

@@ -42,6 +42,10 @@ def nudge(get_conn, actor: str, audience: dict) -> None:
         import fcm  # api/fcm.py
         data = {"action": "ui-changed", "ts": str(int(time.time()))}
         by = f"ui:{actor}"
+        if "terminal_id" in audience:
+            fcm._fanout_to_carts(get_conn, by, [audience["terminal_user_id"]], data, "ui-changed",
+                                 terminal_id=audience["terminal_id"], environment=audience["environment"])
+            return
         ids = audience.get("cart_user_ids")
         if audience.get("environment"):
             ids = None

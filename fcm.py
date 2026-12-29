@@ -255,7 +255,8 @@ def broadcast_menu_changed_to_carts(get_conn, triggered_by: str, cart_user_ids: 
 
 
 def _fanout_to_carts(get_conn, triggered_by: str, cart_user_ids: List[int],
-                     data: Dict[str, str], scope_tag: str) -> Dict[str, Any]:
+                     data: Dict[str, str], scope_tag: str, *,
+                     terminal_id: Optional[str] = None, environment: Optional[str] = None) -> Dict[str, Any]:
     """Send `data` to every token of a SPECIFIC cart-user set. Returns a per-cart
     breakdown (delivered = >=1 live token got it — not proof of a completed pull).
     Prunes dead tokens; records one summary row in sync_pull_events_test."""
@@ -273,8 +274,11 @@ def _fanout_to_carts(get_conn, triggered_by: str, cart_user_ids: List[int],
             JOIN cart_users_test u ON u.id = t.user_id
             LEFT JOIN locations_test l ON l.id = u.location_id
             WHERE t.user_id = ANY(%s)
+              AND (%s IS NULL OR (t.device_id=%s AND u.active AND u.role='cart' AND l.id IS NOT NULL
+                   AND CASE WHEN l.is_demo THEN 'demo' WHEN l.is_dev THEN 'development'
+                            ELSE 'production' END = %s))
             """,
-            (list(cart_user_ids),),
+            (list(cart_user_ids), terminal_id, terminal_id, environment),
         )
         rows = cur.fetchall()
 

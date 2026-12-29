@@ -20,7 +20,7 @@ WITH c AS (
 """
 
 
-def mount(app, *, get_conn: Callable, admin_dep: Callable) -> None:
+def mount(app, *, get_conn: Callable, admin_dep: Callable, push=None) -> None:
     r = APIRouter(prefix="/v1/dashboard/studio", tags=["studio"])
 
     @r.post("/logout")
@@ -54,4 +54,8 @@ def mount(app, *, get_conn: Callable, admin_dep: Callable) -> None:
             items = cur.fetchall()
         return {"summary": summary, "matched": matched, "items": items}
 
+    from . import releases, monitoring, updates
+    updates.mount(r, get_conn, admin_dep)
+    monitoring.mount(r, get_conn, admin_dep)
+    releases.mount(r, get_conn, admin_dep, push)
     app.include_router(r)

@@ -10320,4 +10320,4 @@ code_push.mount(app, get_conn=get_conn, api_token=API_TOKEN,
                 extract_bearer=_extract_bearer, require_admin78=require_admin78)
 
 import studio
-studio.mount(app, get_conn=get_conn, admin_dep=require_admin78)
+studio.mount(app, get_conn=get_conn, admin_dep=require_admin78, push=fillcoff_push(sdui_conn))

@@ -94,7 +94,7 @@ def rollback(cur, screen_id: str, to_version: Optional[int], actor: str,
         "WHERE screen_id = %s AND active AND audience->>'environment' = %s", (screen_id, environment))
     aud = {"all": True, "environment": environment}
     publish(cur, screen_id, to_version, aud, 100, actor)
-    audit(cur, actor, "rollback", screen_id, to_version, {"to_version": to_version})
+    audit(cur, actor, "rollback", screen_id, to_version, {"to_version": to_version, "environment": environment})
     return to_version, aud
 
 
@@ -136,11 +136,13 @@ def environment_of(cur, location_id: Optional[int]) -> Optional[str]:
 
 
 def _matches(r: dict, user_id: int, location_id: Optional[int],
-             client: str = DEFAULT_CLIENT, role: str = DEFAULT_ROLE, env: Optional[str] = None) -> bool:
+             client: str = DEFAULT_CLIENT, role: str = DEFAULT_ROLE, env: Optional[str] = None, terminal_id: Optional[str] = None) -> bool:
     a = r["audience"] or {}
     if a.get("environment") and a["environment"] != env:
         return False
-    if a.get("all"):
+    if "terminal_id" in a:
+        ok = bool(terminal_id) and a["terminal_id"] == terminal_id and a.get("terminal_user_id") == user_id
+    elif a.get("all"):
         ok = True
     elif "cart_user_ids" in a:
         ok = user_id in a["cart_user_ids"]
@@ -158,15 +160,18 @@ def _matches(r: dict, user_id: int, location_id: Optional[int],
 
 
 def _specificity(audience: dict) -> int:
-    """Most specific release wins for one screen: named carts > client+role > location/client > role > all."""
+    """Most specific release wins for one screen: terminal > named carts > client+role > location/client > role > all."""
     a = audience or {}
+    if "terminal_id" in a:
+        return 200
     if "cart_user_ids" in a:
         return 100
     return (20 if "location_ids" in a else 0) + (10 if "clients" in a else 0) + (5 if "roles" in a else 0)
 
 
 def effective_for(cur, user_id: int, location_id: Optional[int], shell_version: int,
-                  client: str = DEFAULT_CLIENT, role: str = DEFAULT_ROLE) -> Dict[str, dict]:
+                  client: str = DEFAULT_CLIENT, role: str = DEFAULT_ROLE,
+                  terminal_id: Optional[str] = None) -> Dict[str, dict]:
     """screen_id -> {version, tree_hash, min_shell_version, kind} for this cart.
     Several releases of one screen can be live for different audiences (per client / role);
     the most specific match wins, newest breaks ties. A release the shell is too old to
@@ -179,16 +184,18 @@ def effective_for(cur, user_id: int, location_id: Optional[int], shell_version: 
         "WHERE r.active AND v.min_shell_version <= %s AND ("
         "r.audience @> %s OR r.audience @> %s OR ("
         "NOT (r.audience ? 'cart_user_ids') AND "
+        "(NOT (r.audience ? 'terminal_id') OR r.audience @> %s) AND "
         "(NOT (r.audience ? 'location_ids') OR r.audience @> %s) AND "
         "(NOT (r.audience ? 'clients') OR r.audience @> %s) AND "
         "(NOT (r.audience ? 'roles') OR r.audience @> %s))) ORDER BY r.id DESC",
         (shell_version, Json({"all": True}), Json({"cart_user_ids": [user_id]}),
+         Json({"terminal_id": terminal_id, "terminal_user_id": user_id}),
          Json({"location_ids": [location_id]}), Json({"clients": [client]}), Json({"roles": [role]})))
     rows = cur.fetchall()
     env = environment_of(cur, location_id)
     out: Dict[str, dict] = {}
     for r in rows:  # newest first
-        if r["min_shell_version"] > shell_version or not _matches(r, user_id, location_id, client, role, env):
+        if r["min_shell_version"] > shell_version or not _matches(r, user_id, location_id, client, role, env, terminal_id):
             continue
         cur_best = out.get(r["screen_id"])
         if cur_best is None or _specificity(r["audience"]) > _specificity(cur_best["audience"]):
@@ -205,6 +212,10 @@ def matching_user_ids(cur, audience: dict) -> List[int]:
     loc_client = {r["location_id"]: r["client_key"] for r in cur.fetchall()}
     cur.execute("SELECT user_id, client_key, ui_role FROM sdui_profiles_test")
     prof = {r["user_id"]: r for r in cur.fetchall()}
+    # Studio can send a large list of changed carts. Avoid scanning that
+    # list again for every account, while keeping the environment check.
+    if "cart_user_ids" in audience:
+        audience = dict(audience, cart_user_ids=set(audience["cart_user_ids"]))
     probe = {"audience": audience, "screen_id": "", "rollout_pct": 100}
     out = []
     for u in users:
@@ -259,6 +270,34 @@ def get_tree(cur, screen_id: str, version: int) -> Any:
 
 
 # ── device telemetry + auto-rollback ──
+def track_terminal(cur, caller, scope, shell, ack=None):
+    args = (caller["user_id"], caller.get("terminal_id") or "", scope, shell)
+    if ack is None:
+        cur.execute("""
+            INSERT INTO sdui_terminals_test AS t (user_id,terminal_id,scope_id,shell_version)
+            VALUES (%s,%s,%s,%s) ON CONFLICT(user_id,terminal_id) DO UPDATE
+            SET scope_id=excluded.scope_id, shell_version=excluded.shell_version, last_seen_at=NOW(),
+                code_reported_at=CASE WHEN t.scope_id IS NOT DISTINCT FROM excluded.scope_id THEN t.code_reported_at END,
+                screens=CASE WHEN t.scope_id IS NOT DISTINCT FROM excluded.scope_id THEN t.screens ELSE '{}' END,
+                manifest_hash=CASE WHEN t.scope_id IS NOT DISTINCT FROM excluded.scope_id THEN t.manifest_hash END,
+                last_error=CASE WHEN t.scope_id IS NOT DISTINCT FROM excluded.scope_id THEN t.last_error END,
+                acknowledged_at=CASE WHEN t.scope_id IS NOT DISTINCT FROM excluded.scope_id
+                                     THEN t.acknowledged_at END
+            WHERE t.last_seen_at < NOW()-INTERVAL '5 minutes' OR t.shell_version<>excluded.shell_version
+               OR t.scope_id IS DISTINCT FROM excluded.scope_id
+        """, args)
+    else:
+        cur.execute("""
+            INSERT INTO sdui_terminals_test AS t (user_id,terminal_id,scope_id,shell_version,manifest_hash,
+                                             screens,last_error,acknowledged_at)
+            VALUES (%s,%s,%s,%s,%s,%s,%s,NOW()) ON CONFLICT(user_id,terminal_id) DO UPDATE
+            SET scope_id=excluded.scope_id, shell_version=excluded.shell_version,
+                code_reported_at=CASE WHEN t.scope_id IS NOT DISTINCT FROM excluded.scope_id THEN t.code_reported_at END,
+                manifest_hash=excluded.manifest_hash, screens=excluded.screens, last_error=excluded.last_error,
+                last_seen_at=NOW(), acknowledged_at=NOW()
+        """, args + (ack.manifest_hash, Json(ack.screens), ack.error))
+
+
 def touch_device(cur, user_id: int, username: Optional[str], scope_id: Optional[int], shell_version: int) -> None:
     cur.execute(
         "INSERT INTO sdui_devices_test (user_id, username, scope_id, shell_version) VALUES (%s,%s,%s,%s) "
@@ -281,20 +320,21 @@ def ack_device(cur, user_id: int, username: Optional[str], scope_id: Optional[in
         (user_id, username, scope_id, shell_version, manifest_hash, Json(screens), error))
 
 
-def record_report(cur, user_id: int, screen_id: str, version: int, error: Optional[str]) -> List[dict]:
+def record_report(cur, user_id: int, screen_id: str, version: int, error: Optional[str],
+                  terminal_id: Optional[str] = None) -> List[dict]:
     """Return the distinct audiences deactivated by this render failure."""
     # Serialize only failures of the same version to avoid missing a concurrent threshold crossing.
     cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s), %s)", (screen_id, version))
-    cur.execute("INSERT INTO sdui_reports_test (user_id, screen_id, version, error) VALUES (%s,%s,%s,%s)",
-                (user_id, screen_id, version, (error or "")[:500]))
     cur.execute("SELECT location_id FROM cart_users_test WHERE id = %s", (user_id,))
     env = environment_of(cur, (cur.fetchone() or {}).get("location_id"))
+    cur.execute("INSERT INTO sdui_reports_test (user_id, screen_id, version, error, terminal_id, environment) "
+                "VALUES (%s,%s,%s,%s,%s,%s)", (user_id, screen_id, version, (error or "")[:500], terminal_id, env))
     cur.execute(
         "SELECT COUNT(DISTINCT rp.user_id) AS n FROM sdui_reports_test rp "
         "JOIN cart_users_test u ON u.id = rp.user_id "
         f"LEFT JOIN ({_ENV_SQL}) e ON e.id = u.location_id "
         "WHERE rp.screen_id = %s AND rp.version = %s AND rp.created_at > NOW() - INTERVAL '1 hour' "
-        "AND e.env IS NOT DISTINCT FROM %s", (screen_id, version, env))
+        "AND COALESCE(rp.environment, e.env) IS NOT DISTINCT FROM %s", (screen_id, version, env))
     n = cur.fetchone()["n"]
     if n < int(os.environ.get("SDUI_AUTO_ROLLBACK_FAILS", "3")):
         return []
